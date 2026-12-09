@@ -7,6 +7,7 @@ const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || "127.0.0.1";
 const MAX_BODY = 5 * 1024 * 1024;
 const SUGGEST_LIMIT = 10;
+const MAX_SUGGEST_LENGTH = 64;
 const CYRILLIC = /[\u0400-\u04FF]+/g;
 
 const CORS = {
@@ -21,17 +22,15 @@ const factory = await loadModule();
 const aff = await readFile(new URL("./words/mn_MN.aff", import.meta.url));
 const dic = await readFile(new URL("./words/mn_MN.dic", import.meta.url));
 
-// dict-mn's aff ships solid REP/TRY rules; these two hunspell directives
-// widen the ngram suggestion pass so lists come back closer to 10 entries.
-const affText = Buffer.from(aff).toString("utf8");
+// The n-gram pass is reserved for words with no direct corrections.
+const affText = aff.toString("utf8");
 const DICT_VERSION = affText.match(/^# Version: (.+)$/m)?.[1] ?? "unknown";
-const tunedAff = Buffer.concat([Buffer.from(aff), Buffer.from("\nMAXNGRAMSUGS 10\nMAXDIFF 10\n")]);
+const tunedAff = Buffer.concat([aff, Buffer.from("\nMAXNGRAMSUGS 10\nMAXDIFF 10\n")]);
 const affPath = factory.mountBuffer(tunedAff, "mn_MN.aff");
 const dicPath = factory.mountBuffer(dic, "mn_MN.dic");
 const hunspell = factory.create(affPath, dicPath);
 
 const TRY_LETTERS = [...new Set((affText.match(/^TRY (.+)$/m)?.[1] ?? "").toLowerCase())];
-const MAX_EDIT_LENGTH = 16;
 
 const publicDir = new URL("./public/", import.meta.url);
 const staticFiles = new Map([
@@ -64,6 +63,21 @@ function isSpelled(word) {
   return false;
 }
 
+function memoizeWord(lookup, limit) {
+  const cache = new Map();
+  return (word) => {
+    // Avoid retaining unbounded input strings from large pasted documents.
+    if (word.length > MAX_SUGGEST_LENGTH) return lookup(word);
+    if (cache.has(word)) return cache.get(word);
+    const result = lookup(word);
+    if (cache.size >= limit) cache.delete(cache.keys().next().value);
+    cache.set(word, result);
+    return result;
+  };
+}
+
+const checkWord = memoizeWord(isSpelled, 4096);
+
 function findMisspellings(text) {
   const found = [];
   const seen = new Set();
@@ -71,63 +85,39 @@ function findMisspellings(text) {
     const key = word.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    if (!isSpelled(word)) found.push(word);
+    if (!checkWord(word)) found.push(word);
   }
   return found;
 }
 
-function editVariants(word) {
-  const letters = [...word.toLowerCase()];
-  const size = letters.length;
-  const dedupDeletions = [];
-  const deletions = [];
-  const transpositions = [];
-  const substitutions = [];
-  const insertions = [];
+function singleEdits(word) {
+  const edits = new Map();
+  const add = (variant, cost) => {
+    if (variant && cost < (edits.get(variant) ?? Infinity)) edits.set(variant, cost);
+  };
 
-  for (let i = 0; i < size; i++) {
-    if (size > 2) {
-      const v = letters.slice(0, i).join("") + letters.slice(i + 1).join("");
-      if ((i > 0 && letters[i] === letters[i - 1]) || (i < size - 1 && letters[i] === letters[i + 1])) {
-        dedupDeletions.push(v);
-      } else {
-        deletions.push(v);
+  for (let i = 0; i <= word.length; i++) {
+    const prefix = word.slice(0, i);
+    const suffix = word.slice(i);
+    const current = word[i];
+    const previous = word[i - 1];
+    if (current) {
+      const rest = suffix.slice(1);
+      const repeated = current === previous || current === word[i + 1];
+      const deletionCost = word.length === 2 ? 6 : repeated ? 0 : 2;
+      add(prefix + rest, deletionCost);
+      if (word[i + 1] && current !== word[i + 1]) {
+        add(prefix + word[i + 1] + current + suffix.slice(2), 3);
       }
-    }
-  }
-
-  for (let i = 0; i < size - 1; i++) {
-    if (letters[i] !== letters[i + 1]) {
-      transpositions.push(
-        letters.slice(0, i).join("") + letters[i + 1] + letters[i] + letters.slice(i + 2).join("")
-      );
-    }
-  }
-
-  if (size <= MAX_EDIT_LENGTH) {
-    for (let i = 0; i < size; i++) {
-      const prefix = letters.slice(0, i).join("");
-      const suffix = letters.slice(i + 1).join("");
       for (const letter of TRY_LETTERS) {
-        if (letter !== letters[i]) {
-          substitutions.push(prefix + letter + suffix);
-        }
+        if (letter !== current) add(prefix + letter + rest, 4);
       }
     }
-  }
-
-  if (size <= 14) {
-    for (let i = 0; i <= size; i++) {
-      const prefix = letters.slice(0, i).join("");
-      const suffix = letters.slice(i).join("");
-      for (const letter of TRY_LETTERS) {
-        insertions.push(prefix + letter + suffix);
-      }
+    for (const letter of TRY_LETTERS) {
+      add(prefix + letter + suffix, letter === previous || letter === current ? 1 : 5);
     }
   }
-
-  const candidates = [...new Set([...dedupDeletions, ...deletions, ...transpositions, ...substitutions, ...insertions])];
-  return candidates.filter((variant) => isSpelled(variant));
+  return edits;
 }
 
 function applyCasing(source, target) {
@@ -140,34 +130,20 @@ function applyCasing(source, target) {
   return target.toLowerCase();
 }
 
-function buildSuggestions(word) {
-  if (isSpelled(word)) return [];
+const buildSuggestions = memoizeWord((word) => {
+  if (!word || word.length > MAX_SUGGEST_LENGTH || checkWord(word)) return [];
   const source = word.toLowerCase();
-  const seen = new Set([source]);
-  const out = [];
-  const push = (raw) => {
-    const key = raw.toLowerCase();
-    const suggestion = applyCasing(word, raw);
-    // applyCasing can turn a differently-cased dictionary entry (e.g. the
-    // ALL-CAPS УЛАНБААТАР) into the word itself, which would offer the user a
-    // no-op replacement. Never let a suggestion equal what they typed.
-    if (seen.has(key) || suggestion.toLowerCase() === source) return true;
-    seen.add(key);
-    out.push(suggestion);
-    return out.length < SUGGEST_LIMIT;
-  };
+  const edits = /^[\u0400-\u04FF]+$/.test(source) ? singleEdits(source) : new Map();
+  const close = [...edits].filter(([variant]) => isSpelled(variant));
 
-  if ([...word].length >= 3) {
-    const variants = editVariants(word);
-    for (const variant of [...variants.filter((v) => supplement.has(v)), ...variants.filter((v) => !supplement.has(v))]) {
-      if (!push(variant)) return out;
-    }
-  }
-  for (const raw of hunspell.suggest(word)) {
-    if (!push(raw)) break;
-  }
-  return out;
-}
+  // Exact one-edit matches are cheap and cover affixed forms as well as headwords.
+  // Ask Hunspell for rule-based alternatives only if the edit search found none.
+  const ranked = close.length
+    ? close.sort(([a, aCost], [b, bCost]) => aCost - bCost || Number(supplement.has(b)) - Number(supplement.has(a)))
+      .map(([variant]) => variant)
+    : hunspell.suggest(word).map((variant) => variant.toLowerCase());
+  return [...new Set(ranked)].filter((variant) => variant !== source).map((variant) => applyCasing(word, variant));
+}, 512);
 
 function json(res, status, body, extraHeaders = {}) {
   const payload = Buffer.from(JSON.stringify(body));
@@ -263,7 +239,8 @@ const server = createServer(async (req, res) => {
         status = 400;
         return json(res, 400, { error: "word must be a string" });
       }
-      json(res, 200, buildSuggestions(body.word));
+      const suggestions = buildSuggestions(body.word);
+      json(res, 200, body.all === true ? suggestions : suggestions.slice(0, SUGGEST_LIMIT));
     } else if (req.method === "POST" && pathname === "/cms-client/modules/spellchecker/replace") {
       await readBody(req);
       json(res, 200, {});

@@ -8,8 +8,8 @@
     <meta property="og:title" content="Алдаа шалгагч — Монгол хэлний зөв бичгийн шалгагч" />
     <meta property="og:description" content="Монгол хэлний текстийг бичих зуур шалгаж, нэг товшилтоор засна." />
     <meta property="og:type" content="website" />
-    <meta name="theme-color" content="#f5f2ea" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#16150f" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#eeedf6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#171521" media="(prefers-color-scheme: dark)" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
@@ -23,8 +23,9 @@
       </a>
 
       <span class="popwrap">
-        <button type="button" class="topbtn" id="settings-btn" aria-haspopup="true" aria-expanded="false" title="Тохиргоо" aria-label="Тохиргоо">
-          <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h10" /><path d="M18 7h2" /><circle cx="16" cy="7" r="2" /><path d="M4 17h2" /><path d="M10 17h10" /><circle cx="8" cy="17" r="2" /></svg>
+        <button type="button" class="topbtn" id="settings-btn" aria-controls="settings-menu" aria-expanded="false">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10" /><path d="M18 7h2" /><circle cx="16" cy="7" r="2" /><path d="M4 17h2" /><path d="M10 17h10" /><circle cx="8" cy="17" r="2" /></svg>
+          Тохиргоо
         </button>
         <div class="menu" id="settings-menu" hidden>
           <label class="menu__item">
@@ -37,8 +38,9 @@
     </header>
 
     <main class="layout" id="app">
-      <section class="editor" aria-label="Текст засварлагч">
+      <section class="editor" aria-labelledby="editor-title">
         <div class="toolbar">
+          <h1 class="editor__title" id="editor-title">Шалгах текст</h1>
           <div class="history" role="group" aria-label="Түүх">
             <button type="button" class="iconbtn" id="undo-btn" title="Буцаах" aria-label="Буцаах" disabled>
               <svg class="ic" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></svg>
@@ -47,16 +49,6 @@
               <svg class="ic" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5" /><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" /></svg>
             </button>
           </div>
-
-          <div class="stats" aria-live="polite">
-            <span id="stat-words">0 үг</span>
-            <span class="stats__sep" aria-hidden="true">·</span>
-            <span id="stat-chars">0 тэмдэгт</span>
-            <span class="stats__sep" aria-hidden="true">·</span>
-            <span id="stat-sentences">0 өгүүлбэр</span>
-          </div>
-
-          <span class="errcount" id="err-count" role="status" hidden></span>
 
           <div class="toolgroup" role="group" aria-label="Тексттэй ажиллах">
             <button type="button" class="iconbtn" id="copy-all-btn" title="Бүх текстийг хуулах" aria-label="Бүх текстийг хуулах">
@@ -79,8 +71,8 @@
             autocomplete="off"
             autocapitalize="off"
             autofocus
-            aria-label="Шалгах текст"
-            placeholder="Энд текстээ бичих эсвэл буулгана уу. Алдаатай үгс шууд тэмдэглэгдэнэ."
+            aria-labelledby="editor-title"
+            placeholder="Энд текстээ бичих эсвэл буулгана уу…"
           ></textarea>
         </div>
 
@@ -91,21 +83,33 @@
             <button type="button" class="fmtbtn" data-case="sentence">Өгүүлбэрийн хэлбэр</button>
             <button type="button" class="fmtbtn" data-case="title">Үг Бүрийн Эх Үсэг</button>
           </div>
-          <p class="status" id="status" role="status"></p>
+          <div class="editor__meta">
+            <div class="stats">
+              <span id="stat-words">0 үг</span>
+              <span class="stats__sep" aria-hidden="true">·</span>
+              <span id="stat-chars">0 тэмдэгт</span>
+              <span class="stats__sep" aria-hidden="true">·</span>
+              <span id="stat-sentences">0 өгүүлбэр</span>
+            </div>
+            <p class="status" id="status" role="status"></p>
+          </div>
         </div>
       </section>
 
-      <aside class="side" aria-label="Алдаатай үгс">
+      <aside class="side" aria-labelledby="side-title">
         <div class="side__head">
-          <h2 class="side__title">Алдаатай үгс</h2>
-          <button type="button" class="linkbtn" id="clear-history" title="Зассан үгсийн түүхийг цэвэрлэх">Түүх цэвэрлэх</button>
+          <h2 class="side__title" id="side-title">Алдаатай үгс</h2>
+          <span class="errcount" id="err-count" role="status" hidden></span>
         </div>
         <div class="side__body">
           <div class="historylist" id="history-list"></div>
           <div class="empty" id="empty">
             <p class="empty__title" id="empty-title">Алдаа олдсонгүй</p>
-            <p class="empty__sub" id="empty-sub">Алдаатай үг энд харагдана.</p>
+            <p class="empty__sub" id="empty-sub">Текст бичихэд алдаатай үгс энд харагдана.</p>
           </div>
+        </div>
+        <div class="side__foot">
+          <button type="button" class="linkbtn" id="clear-history" title="Зассан үгсийн түүхийг цэвэрлэх">Түүх цэвэрлэх</button>
         </div>
       </aside>
     </main>
@@ -116,7 +120,7 @@
       <a href="https://github.com/kotakunp/spellcheck-muur-app" target="_blank" rel="noreferrer">Эх код</a>
     </footer>
 
-    <div class="hovercard" id="hover-card" hidden></div>
+    <div class="hovercard" id="hover-card" role="group" aria-label="Засах санал" hidden></div>
 
     <script src="/app.js"></script>
   </body>

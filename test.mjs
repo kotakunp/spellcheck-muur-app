@@ -73,6 +73,9 @@ for (const [typo, fix] of [
   ["тээвэрээр", "тээврээр"],
   ["саайн", "сайн"],
   ["монгл", "монгол"],
+  ["боловсрууллтынхаа", "боловсруулалтынхаа"],
+  ["боловсруулалтызхаа", "боловсруулалтынхаа"],
+  ["болвсрл", "боловсрол"],
 ]) {
   const got = await post("/cms-client/modules/spellchecker/suggest", { word: typo });
   assert(`suggest(${typo}) offers ${fix} first`, got.data[0] === fix, got.data.slice(0, 3));
@@ -98,6 +101,11 @@ assert("suggest excludes input word", !sug.data.some((s) => s.toLowerCase() === 
 
 const sugValid = await post("/cms-client/modules/spellchecker/suggest", { word: "сайн" });
 assert("suggest on valid word returns []", sugValid.status === 200 && sugValid.data.length === 0, sugValid.data);
+
+const shortTypos = await post("/cms-client/modules/spellchecker/suggest", { word: "бй" });
+const allShortTypos = await post("/cms-client/modules/spellchecker/suggest", { word: "бй", all: true });
+assert("expanded suggestions keep the default ranking", JSON.stringify(allShortTypos.data.slice(0, 10)) === JSON.stringify(shortTypos.data));
+assert("expanded suggestions include close matches beyond the API default", allShortTypos.data.length > 10 && allShortTypos.data.includes("буй"), allShortTypos.data);
 
 const rep = await post("/cms-client/modules/spellchecker/replace", { source: "аа", target: "бб" });
 assert("replace is a no-op 200", rep.status === 200, rep.status);

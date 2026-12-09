@@ -63,7 +63,7 @@ async function hoverMark(locator) {
   await page.locator("#hover-card").waitFor({ state: "visible", timeout: 6000 });
 }
 
-// paint() only runs once the 400ms debounced check comes back. A plain
+// paint() only runs once the debounced check comes back. A plain
 // waitForSelector(".pad__marks mark") passes on the *previous* text's marks, so
 // wait until the painted backdrop actually matches the textarea.
 const waitForFreshMarks = () =>
@@ -618,6 +618,52 @@ check("no horizontal overflow on mobile", noHorizontalScroll, await page.evaluat
 check("sidebar visible on mobile", await page.locator(".side").isVisible());
 check("error panel stays visible on mobile", (await page.locator("#history-list .errrow, #history-list .histentry").count()) > 0);
 await page.screenshot({ path: new URL("13-mobile.png", SHOTS).pathname, fullPage: true });
+
+// Open a typo in the middle of a scrolled document on a narrow screen.
+await page.setViewportSize({ width: 390, height: 620 });
+await page.locator("#text").fill(Array.from({ length: 45 }, () => "Энэ бол Уланбаатар хот.").join("\n"));
+await waitForFreshMarks();
+await page.evaluate(() => {
+  window.scrollTo(0, 55);
+  document.getElementById("text").scrollTop = 420;
+});
+await page.waitForFunction(() => document.getElementById("backdrop").scrollTop === 420);
+const middle = await page.evaluate(() => {
+  const box = document.getElementById("pad").getBoundingClientRect();
+  const rect = [...document.querySelectorAll("#backdrop mark")].map((mark) => mark.getBoundingClientRect())
+    .find((rect) => rect.top > box.top + 32 && rect.bottom < box.bottom - 32);
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+});
+await page.mouse.click(middle.x, middle.y);
+await page.locator("#hover-card .rank__item").first().waitFor();
+const scrollPosition = () => page.evaluate(() => ({
+  page: window.scrollY,
+  editor: document.getElementById("text").scrollTop,
+}));
+const beforeCorrection = await scrollPosition();
+await pickRank();
+await waitForFreshMarks();
+const afterCorrection = await scrollPosition();
+check("correction preserves page and editor scroll", beforeCorrection.page > 0 && beforeCorrection.editor > 0 &&
+  afterCorrection.page === beforeCorrection.page && afterCorrection.editor === beforeCorrection.editor,
+{ beforeCorrection, afterCorrection });
+check("correction leaves the caret at the chosen occurrence", await page.locator("#text").evaluate((el) =>
+  el.selectionStart > 100 && el.selectionStart < el.value.length && el.value.slice(0, el.selectionStart).endsWith("Улаанбаатар")));
+
+// Keyboard users can reach suggestions beyond the preview from the error panel.
+await page.locator("#text").fill("бй");
+await waitForFreshMarks();
+await page.locator(".errrow").first().focus();
+await page.keyboard.press("Enter");
+await page.waitForFunction(() => document.activeElement?.matches("#hover-card .rank__item"));
+await page.locator("#hover-card summary").focus();
+await page.keyboard.press("Enter");
+const extraSuggestion = page.getByRole("button", { name: "буй", exact: true });
+await extraSuggestion.waitFor();
+await extraSuggestion.focus();
+await page.keyboard.press("Enter");
+check("keyboard can apply suggestions from the expanded list", (await textValue()) === "буй");
+
 await page.setViewportSize({ width: 1440, height: 950 });
 await page.waitForTimeout(300);
 

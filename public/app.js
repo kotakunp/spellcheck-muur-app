@@ -33,7 +33,7 @@ let ignored = new Set(readStored());
 let sessionSkipped = new Set();
 let misspellings = [];
 let replaceLog = [];
-let requestId = 0;
+let activeCheck;
 let debounce = null;
 let statusIsError = false;
 let history = [""];
@@ -52,6 +52,8 @@ class BoundedMap extends Map {
   }
 }
 const suggestionCache = new BoundedMap(300);
+const markOffsets = new WeakMap();
+let marksByWord = new Map();
 
 // ===== Small helpers =====
 function readStored() {
@@ -103,6 +105,7 @@ function updateStats() {
 // The textarea fills the pad via CSS; only the backdrop needs to make room
 // for the textarea's scrollbar so wrapped lines break at the same place.
 function fit() {
+  if (CSS.supports("scrollbar-gutter: stable")) return;
   const scrollbar = textEl.offsetWidth - textEl.clientWidth;
   marksEl.style.paddingRight = "";
   const base = parseFloat(getComputedStyle(marksEl).paddingRight) || 0;
@@ -122,17 +125,26 @@ function paintMarks(value, flagged) {
   let cursor = 0;
   // --i is the stagger index the just-checked animation reuses.
   let i = 0;
+  const offsets = [];
   for (const match of value.matchAll(CYRILLIC)) {
     html += escapeHtmlLite(value.slice(cursor, match.index));
     const word = match[0];
     if (flagged.has(word.toLowerCase())) {
       html += `<mark data-word="${escapeHtmlLite(word)}" style="--i:${i++}">${escapeHtmlLite(word)}</mark>`;
+      offsets.push(match.index);
     } else {
       html += escapeHtmlLite(word);
     }
     cursor = match.index + word.length;
   }
   marksEl.innerHTML = `${html}${escapeHtmlLite(value.slice(cursor))}\n`;
+  marksByWord = new Map();
+  marksEl.querySelectorAll("mark").forEach((mark, index) => {
+    const key = mark.dataset.word.toLowerCase();
+    if (!marksByWord.has(key)) marksByWord.set(key, []);
+    marksByWord.get(key).push(mark);
+    markOffsets.set(mark, offsets[index]);
+  });
 }
 
 function paint() {
@@ -158,7 +170,9 @@ function paint() {
 function markAt(x, y) {
   for (const mark of marksEl.querySelectorAll("mark")) {
     for (const rect of mark.getClientRects()) {
-      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return mark;
+      if (rect.top > y) return null;
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom &&
+          textEl.value.startsWith(mark.dataset.word, markOffsets.get(mark))) return mark;
     }
   }
   return null;
@@ -166,7 +180,8 @@ function markAt(x, y) {
 // ===== Checking =====
 function scheduleCheck() {
   clearTimeout(debounce);
-  debounce = setTimeout(runCheck, 400);
+  activeCheck?.abort();
+  debounce = setTimeout(runCheck, 180);
 }
 
 // After a check that flags something new, the fresh marks pop in with a short
@@ -184,35 +199,39 @@ function flashResults() {
 
 async function runCheck() {
   clearTimeout(debounce);
+  activeCheck?.abort();
   const value = textEl.value;
-  updateStats();
   if (!value.trim()) {
-    requestId++;
     misspellings = [];
     setStatus("");
     paint();
     flashResults();
-    return;
+    return true;
   }
-  const id = ++requestId;
+  const controller = new AbortController();
+  activeCheck = controller;
   try {
     const res = await fetch(`${API}/check`, {
       method: "POST",
+      signal: controller.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: value }),
     });
     if (!res.ok) throw new Error(String(res.status));
     const data = await res.json();
-    if (id !== requestId) return;
+    if (controller.signal.aborted) return;
     misspellings = data.filter((word) => !ignored.has(word.toLowerCase()) && !sessionSkipped.has(word.toLowerCase()));
     // A successful check clears a stale connection error but keeps info messages
     // describing what just happened.
     if (statusIsError) setStatus("");
     paint();
     flashResults();
+    return true;
   } catch {
-    if (id !== requestId) return;
+    if (controller.signal.aborted) return;
     setStatus("Шалгаж чадсангүй. Серверт холбогдохгүй байна.", "error");
+  } finally {
+    if (activeCheck === controller) activeCheck = null;
   }
 }
 
@@ -223,9 +242,9 @@ async function forceCheck() {
   editorEl.classList.remove("is-scanning");
   void editorEl.offsetWidth;
   editorEl.classList.add("is-scanning");
-  await runCheck();
+  const completed = await runCheck();
   editorEl.classList.remove("is-scanning");
-  if (statusIsError) return;
+  if (!completed) return;
   if (misspellings.length) setStatus(`${formatNum(misspellings.length)} алдаа олдлоо.`);
   else if (textEl.value.trim()) setStatus("Алдаа олдсонгүй.");
 }
@@ -234,7 +253,6 @@ async function forceCheck() {
 function logReplacement(from, to, count) {
   replaceLog.push({ from, to, count, at: Date.now() });
   if (replaceLog.length > 100) replaceLog.shift();
-  renderHistory();
 }
 
 function buildHistoryEntry(entry) {
@@ -260,16 +278,6 @@ function buildHistoryEntry(entry) {
     row.append(count);
   }
   return row;
-}
-
-// How many times a word is highlighted in the text right now.
-function occurrenceCount(word) {
-  const key = word.toLowerCase();
-  let n = 0;
-  for (const mark of marksEl.querySelectorAll("mark")) {
-    if (mark.dataset.word.toLowerCase() === key) n++;
-  }
-  return n;
 }
 
 // A still-wrong word: click it to jump to the first occurrence.
@@ -303,8 +311,8 @@ const panelRows = new Map();
 function renderHistory() {
   const entries = [];
   for (const word of misspellings) {
-    const count = occurrenceCount(word);
-    entries.push({ key: `e:${word.toLowerCase()}`, word, count });
+    const key = word.toLowerCase();
+    entries.push({ key: `e:${key}`, word, count: marksByWord.get(key)?.length ?? 0 });
   }
   for (let i = replaceLog.length - 1; i >= 0; i--) {
     const entry = replaceLog[i];
@@ -350,13 +358,17 @@ function updateOccurrenceBadge(row, count) {
 
 // Clicking a still-wrong word pins the hover look onto that one exact
 // occurrence, and scrolls it into view if the pad has scrolled past it.
-function focusWord(word) {
-  const key = word.toLowerCase();
-  const mark = [...marksEl.querySelectorAll("mark")].find((el) => el.dataset.word.toLowerCase() === key);
+function focusWord(word, trigger) {
+  const mark = marksByWord.get(word.toLowerCase())?.[0];
   if (!mark) return;
+  if (trigger) {
+    showHoverFor(mark, trigger);
+    return;
+  }
   scrollPadTo(mark);
+  syncScroll();
   pinMark(mark);
-  textEl.focus();
+  textEl.focus({ preventScroll: true });
 }
 
 // The textarea is the real scroller, so nudge it — never the clipped backdrop.
@@ -396,14 +408,14 @@ async function loadSuggestions(word) {
       const res = await fetch(`${API}/suggest`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ word }),
+        body: JSON.stringify({ word, all: true }),
       });
-      const list = res.ok ? await res.json() : [];
+      if (!res.ok) return null;
+      const list = await res.json();
       suggestionCache.set(word, list);
       return list;
     } catch {
-      suggestionCache.set(word, []);
-      return [];
+      return null;
     } finally {
       pendingSuggestions.delete(word);
     }
@@ -424,18 +436,21 @@ function applyCasing(source, target) {
   return target.toLowerCase();
 }
 
-function replaceWord(word, suggestion) {
+function replaceWord(word, suggestion, occurrence, restoreFocus) {
   const key = word.toLowerCase();
   const value = textEl.value;
   let out = "";
   let cursor = 0;
   let count = 0;
+  let caret = null;
+  const { scrollTop, scrollLeft } = textEl;
   for (const match of value.matchAll(CYRILLIC)) {
     out += value.slice(cursor, match.index);
     if (match[0].toLowerCase() === key) {
       // Casing follows each occurrence: ALL CAPS stays caps, Title stays title.
       out += applyCasing(match[0], suggestion);
       count++;
+      if (caret === null || match.index === occurrence) caret = out.length;
     } else {
       out += match[0];
     }
@@ -444,17 +459,20 @@ function replaceWord(word, suggestion) {
   if (!count) return;
   commitHistory();
   textEl.value = out + value.slice(cursor);
+  textEl.setSelectionRange(caret, caret);
+  if (restoreFocus) textEl.focus({ preventScroll: true });
+  textEl.scrollTop = scrollTop;
+  textEl.scrollLeft = scrollLeft;
   commitHistory();
   // The word is fixed now, so drop it from the live list immediately instead of
   // waiting for the re-check — the panel and the pill update in the same frame.
   misspellings = misspellings.filter((item) => item.toLowerCase() !== key);
+  logReplacement(word, suggestion, count);
   fit();
   updateStats();
   paint();
-  logReplacement(word, suggestion, count);
   setStatus(`«${word}» → «${suggestion}»${count > 1 ? ` (${count} удаа)` : ""} солигдлоо.`);
   scheduleCheck();
-  textEl.focus();
 }
 
 function skipWord(word) {
@@ -629,19 +647,22 @@ function toggleMenu(menu, button) {
 }
 
 // ===== Theme =====
-function applyTheme(mode) {
-  if (mode) document.documentElement.dataset.theme = mode;
-  else delete document.documentElement.dataset.theme;
-  const dark = mode ? mode === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+let themeOverride;
+
+function applyTheme() {
+  const dark = themeOverride ? themeOverride === "dark" : systemTheme.matches;
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
   themeToggle.checked = dark;
 }
 
 function initTheme() {
-  let stored = null;
   try {
-    stored = localStorage.getItem(THEME_KEY);
+    const stored = localStorage.getItem(THEME_KEY);
+    if (stored === "dark" || stored === "light") themeOverride = stored;
   } catch {}
-  applyTheme(stored === "dark" || stored === "light" ? stored : null);
+  applyTheme();
+  systemTheme.addEventListener("change", applyTheme);
 }
 
 // ===== Hover suggestion card =====
@@ -650,6 +671,8 @@ let hoverWord = null;
 let hoverDisplay = "";
 let hoverRect = null;
 let hoverToken = 0;
+let hoverOccurrence;
+let hoverTrigger = null;
 let lastHoverMark = null;
 let hoverRaf = 0;
 let hoverPoint = null;
@@ -658,13 +681,9 @@ let pinnedMark = null;
 function setHoverHighlight(word) {
   const key = word ? word.toLowerCase() : null;
   if (key === hoverWord) return;
+  for (const mark of marksByWord.get(hoverWord) ?? []) mark.classList.remove("is-hover");
   hoverWord = key;
-  marksEl.querySelectorAll("mark.is-hover").forEach((el) => el.classList.remove("is-hover"));
-  if (key) {
-    for (const mark of marksEl.querySelectorAll("mark")) {
-      if (mark.dataset.word.toLowerCase() === key) mark.classList.add("is-hover");
-    }
-  }
+  for (const mark of marksByWord.get(key) ?? []) mark.classList.add("is-hover");
   padEl.classList.toggle("is-over-mark", !!key);
 }
 
@@ -677,6 +696,8 @@ function hideHoverCard() {
   hoverToken++;
   lastHoverMark = null;
   hoverRect = null;
+  hoverOccurrence = undefined;
+  hoverTrigger = null;
   hoverDisplay = "";
   setHoverHighlight(null);
   hoverCardEl.hidden = true;
@@ -684,26 +705,26 @@ function hideHoverCard() {
 
 // Small grace period so the pointer can travel from the word onto the card.
 function scheduleHoverHide() {
+  if (hoverCardEl.contains(document.activeElement)) return;
   if (hoverHideTimer) clearTimeout(hoverHideTimer);
   hoverHideTimer = setTimeout(() => {
     hoverHideTimer = null;
-    hideHoverCard();
+    if (!hoverCardEl.contains(document.activeElement)) hideHoverCard();
   }, 240);
 }
 
 function placeHoverCard(rect) {
-  hoverCardEl.style.visibility = "hidden";
   hoverCardEl.hidden = false;
-  const card = hoverCardEl.getBoundingClientRect();
+  const width = hoverCardEl.offsetWidth;
+  const height = hoverCardEl.offsetHeight;
   const gap = 8;
   const top =
-    rect.bottom + gap + card.height > window.innerHeight - 8
-      ? Math.max(8, rect.top - card.height - gap)
+    rect.bottom + gap + height > window.innerHeight - gap
+      ? Math.max(gap, rect.top - height - gap)
       : rect.bottom + gap;
-  const left = Math.min(Math.max(8, rect.left + rect.width / 2 - card.width / 2), window.innerWidth - card.width - 8);
+  const left = Math.min(Math.max(gap, rect.left + (rect.width - width) / 2), window.innerWidth - width - gap);
   hoverCardEl.style.top = `${Math.round(top)}px`;
   hoverCardEl.style.left = `${Math.round(left)}px`;
-  hoverCardEl.style.visibility = "";
 }
 
 async function fillHoverCard(word) {
@@ -715,6 +736,7 @@ async function fillHoverCard(word) {
   list.dataset.role = "ranks";
   const hint = document.createElement("div");
   hint.className = "rank__hint";
+  hint.setAttribute("role", "status");
   list.append(hint);
   const actions = document.createElement("div");
   actions.className = "hovercard__actions";
@@ -732,31 +754,50 @@ async function fillHoverCard(word) {
   hoverCardEl.append(list, actions);
   if (hoverRect) placeHoverCard(hoverRect);
 
+  function candidate(suggestion, index) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = index === 0 ? "rank__item rank__item--best" : "rank__item";
+    item.dataset.sug = suggestion;
+    const no = document.createElement("span");
+    no.className = "rank__no";
+    no.textContent = String(index + 1);
+    no.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "rank__word";
+    label.textContent = suggestion;
+    item.append(no, label);
+    return item;
+  }
+
   const render = (suggestions) => {
     if (token !== hoverToken || hoverCardEl.hidden) return;
     list.textContent = "";
-    if (!suggestions.length) {
-      hint.textContent = "Санал олдсонгүй.";
+    if (!suggestions?.length) {
+      hint.textContent = suggestions ? "Санал олдсонгүй." : "Санал ачаалж чадсангүй.";
       list.append(hint);
     } else {
-      suggestions.slice(0, 6).forEach((suggestion, i) => {
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = i === 0 ? "rank__item rank__item--best" : "rank__item";
-        item.dataset.sug = suggestion;
-        const no = document.createElement("span");
-        no.className = "rank__no";
-        no.textContent = String(i + 1);
-        const label = document.createElement("span");
-        label.className = "rank__word";
-        label.textContent = suggestion;
-        item.append(no, label);
-        list.append(item);
-      });
-      // Candidates arrive with a short stagger, the same way marks pop in.
-      if (token === hoverToken) list.classList.add("rank--in");
+      const previewCount = 6;
+      list.append(...suggestions.slice(0, previewCount).map(candidate));
+      if (suggestions.length > previewCount) {
+        const more = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = `Бусад санал (${suggestions.length - previewCount})`;
+        more.append(summary);
+        more.addEventListener("toggle", () => {
+          if (more.open && more.childElementCount === 1) {
+            more.append(...suggestions.slice(previewCount).map((word, i) => candidate(word, i + previewCount)));
+          }
+          if (token === hoverToken && hoverRect) placeHoverCard(hoverRect);
+        });
+        list.append(more);
+      }
+      list.classList.add("rank--in");
     }
     if (hoverRect && !hoverCardEl.hidden) placeHoverCard(hoverRect);
+    if (hoverTrigger && document.activeElement === hoverTrigger) {
+      (list.querySelector(".rank__item") ?? skip).focus({ preventScroll: true });
+    }
   };
 
   // Cache hit: instant, no request. Otherwise fetch once on demand —
@@ -774,14 +815,16 @@ async function fillHoverCard(word) {
   render(suggestions);
 }
 
-function showHoverFor(mark) {
+function showHoverFor(mark, trigger = null) {
   const word = mark.dataset.word;
-  const rect = mark.getClientRects()[0];
+  const rect = trigger ? trigger.getBoundingClientRect() : mark.getClientRects()[0];
   if (!rect) return;
   const sameWordShown = !hoverCardEl.hidden && hoverDisplay.toLowerCase() === word.toLowerCase();
   setHoverHighlight(word);
   hoverRect = rect;
-  if (sameWordShown) {
+  hoverOccurrence = markOffsets.get(mark);
+  hoverTrigger = trigger;
+  if (sameWordShown && !trigger) {
     placeHoverCard(rect);
     return;
   }
@@ -814,16 +857,13 @@ function updateHover(x, y) {
 }
 
 // ===== Events =====
-textEl.addEventListener("input", () => {
+textEl.addEventListener("input", (event) => {
   hideHoverCard();
   fit();
   updateStats();
   scheduleHistory();
-  scheduleCheck();
-});
-textEl.addEventListener("paste", () => {
-  clearTimeout(debounce);
-  setTimeout(runCheck, 0);
+  if (event.inputType === "insertFromPaste") runCheck();
+  else scheduleCheck();
 });
 textEl.addEventListener("scroll", () => {
   hideHoverCard();
@@ -831,14 +871,10 @@ textEl.addEventListener("scroll", () => {
 });
 
 // Selecting a flagged word inside the textarea.
-function selectWordInText(word) {
-  const key = word.toLowerCase();
-  for (const match of textEl.value.matchAll(CYRILLIC)) {
-    if (match[0].toLowerCase() !== key) continue;
-    textEl.focus();
-    textEl.setSelectionRange(match.index, match.index + match[0].length);
-    return;
-  }
+function selectWordInText(mark) {
+  const start = markOffsets.get(mark);
+  textEl.focus({ preventScroll: true });
+  textEl.setSelectionRange(start, start + mark.dataset.word.length);
 }
 
 // Clicking/tapping a flagged word selects it and opens the ranked list
@@ -849,7 +885,7 @@ padEl.addEventListener("click", (event) => {
     hideHoverCard();
     return;
   }
-  selectWordInText(mark.dataset.word);
+  selectWordInText(mark);
   lastHoverMark = mark;
   showHoverFor(mark);
 });
@@ -874,15 +910,19 @@ hoverCardEl.addEventListener("mouseenter", () => {
   }
 });
 hoverCardEl.addEventListener("mouseleave", scheduleHoverHide);
+hoverCardEl.addEventListener("focusout", (event) => {
+  if (!hoverCardEl.contains(event.relatedTarget)) scheduleHoverHide();
+});
 hoverCardEl.addEventListener("click", (event) => {
   const item = event.target.closest(".rank__item");
   if (item && item.dataset.sug && hoverDisplay) {
-    replaceWord(hoverDisplay, item.dataset.sug);
-    hideHoverCard();
+    const restoreFocus = event.detail === 0 || !matchMedia("(pointer: coarse)").matches;
+    replaceWord(hoverDisplay, item.dataset.sug, hoverOccurrence, restoreFocus);
     return;
   }
   const action = event.target.closest("[data-action]");
   if (!action || !hoverDisplay) return;
+  if (hoverTrigger) textEl.focus({ preventScroll: true });
   if (action.dataset.action === "skip") skipWord(hoverDisplay);
   if (action.dataset.action === "ignore") addToDictionary(hoverDisplay);
   hideHoverCard();
@@ -892,10 +932,12 @@ if (copyAllBtn) copyAllBtn.addEventListener("click", copyAll);
 if (pasteBtn) pasteBtn.addEventListener("click", pasteFromClipboard);
 historyListEl.addEventListener("click", (event) => {
   const row = event.target.closest(".errrow");
-  if (row) focusWord(row.dataset.word);
+  if (row) focusWord(row.dataset.word, event.detail === 0 ? row : null);
 });
 
 clearBtn.addEventListener("click", () => {
+  clearTimeout(debounce);
+  activeCheck?.abort();
   commitHistory();
   textEl.value = "";
   commitHistory();
@@ -923,6 +965,9 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
+    const trigger = hoverTrigger;
+    hideHoverCard();
+    trigger?.focus({ preventScroll: true });
     closeMenus();
     unpinMark();
   }
@@ -936,11 +981,11 @@ undoBtn.addEventListener("click", undo);
 redoBtn.addEventListener("click", redo);
 
 themeToggle.addEventListener("change", () => {
-  const mode = themeToggle.checked ? "dark" : "light";
+  themeOverride = themeToggle.checked ? "dark" : "light";
   try {
-    localStorage.setItem(THEME_KEY, mode);
+    localStorage.setItem(THEME_KEY, themeOverride);
   } catch {}
-  applyTheme(mode);
+  applyTheme();
 });
 clearDictBtn.addEventListener("click", () => {
   clearDictionary();
@@ -956,6 +1001,15 @@ window.addEventListener("resize", () => {
   fit();
   hideHoverCard();
 });
+window.addEventListener("scroll", () => {
+  if (hoverCardEl.hidden) return;
+  if (!hoverTrigger) {
+    hideHoverCard();
+    return;
+  }
+  hoverRect = hoverTrigger.getBoundingClientRect();
+  placeHoverCard(hoverRect);
+}, { passive: true });
 
 // ===== Init =====
 initTheme();

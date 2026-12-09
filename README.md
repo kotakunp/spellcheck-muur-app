@@ -7,8 +7,8 @@ Private drop-in replacement for the `spellcheck.mn` (Болорспелл) check
 ```sh
 npm install
 npm start          # http://127.0.0.1:3456  (PORT / HOST env to change; defaults to 127.0.0.1)
-npm test           # 33 API + static-route assertions
-npm run ui         # 151 Playwright assertions on the UI, writes scripts/shots/*.png
+npm test           # API + static-route assertions
+npm run ui         # Playwright UI checks, writes scripts/shots/*.png
 ```
 
 ## Web UI
@@ -18,9 +18,9 @@ A single screen, no landing page: a slim header (brand + settings), the editor a
 `http://localhost:3456/` — type or paste your text; misspellings are highlighted automatically as you type, hover (or tap) one for ranked candidates, and the sidebar keeps a log of every replacement.
 
 - **Highlight everything at once** — every misspelled word in the document is highlighted simultaneously (soft red tint + wavy underline); the word under the pointer gets a stronger tint across all of its occurrences.
-- **Hover / tap candidates** — hovering (or clicking/tapping) a misspelled word opens a compact ranked list of up to 6 candidates right next to it — just the candidates, no explanations. Click one to replace **every** occurrence at once, keeping each occurrence's own casing (`Уланбаатар → Улаанбаатар`, `УЛАНБААТАР → УЛААНБААТАР`, `уланбаатар → улаанбаатар`). The card also offers *Алгасах* and *Тольд нэмэх*.
+- **Suggestions** — hover or tap a misspelled word, or focus its row in the panel and press Enter. The first six candidates appear immediately after lookup, with the remaining matches under *Бусад санал*. Choosing a suggestion replaces **every** occurrence, preserves casing, and keeps the current scroll position.
 - **Хэлбэр (case tools under the input)** — four buttons apply **БҮГД ТОМ** (UPPERCASE), **бүгд жижиг** (lowercase), **Өгүүлбэрийн хэлбэр** (Sentence case) or **Үг бүрийн эх үсэг** (Title Case) to the selected text — or to the whole text when nothing is selected. Each transform is undoable, preserves the selection, and re-checks automatically.
-- **No check button** — checking is automatic (debounced 400 ms after you stop typing), so there is nothing to press. A red pill next to the stats shows the live error count, the flagged words pop in with a short stagger, and `⌘/Ctrl + ↵` re-checks on demand (with a sweep across the text and a written count).
+- **Automatic checking** — the editor checks 180 ms after you stop typing. The panel header shows the live error count, and `⌘/Ctrl + ↵` re-checks on demand.
 - **Suggestions on hover** — pointing at a word fetches its candidates once, showing a shimmering placeholder while it loads. The answer is cached (bounded at 300 words) and in-flight requests are deduplicated, so the same word never costs two requests and a document with hundreds of errors only pays for the words you actually look at.
 - **Алдаатай үгс panel (right)** — every word the checker still flags, newest state first. A word you have not fixed yet shows as a red row (click it to scroll to the first occurrence and pin the hover highlight on that exact occurrence, with a `×N` badge when the word appears more than once); once you pick a candidate the same panel records it as `wrong → right`, struck through and in green. The panel's Цэвэрлэх only wipes the `wrong → right` rows, never the words still wrong.
 - **Hover actions** — the card also offers *Алгасах* (skip for this session) and *Тольд нэмэх* (add to your personal dictionary, stored in browser `localStorage`); *Тохиргоо → Тольд нэмсэн үгсийг цэвэрлэх* resets it.
@@ -36,7 +36,7 @@ A single screen, no landing page: a slim header (brand + settings), the editor a
 | Endpoint | Body | Response |
 |---|---|---|
 | `POST /cms-client/modules/spellchecker/check` | `{text, key?}` | `["монгл", ...]` — misspelled Cyrillic words, deduped |
-| `POST /cms-client/modules/spellchecker/suggest` | `{word, key?}` | `["монгол", ...]` — up to 10 suggestions |
+| `POST /cms-client/modules/spellchecker/suggest` | `{word, key?, all?}` | `["монгол", ...]` — up to 10 suggestions by default. Set `all: true` for the full ranked list. |
 | `POST /cms-client/modules/spellchecker/replace` | `{source, target}` | `{}` (no-op, kept for client compat) |
 | `GET /healthz` | — | service/engine (with bundled dictionary version)/rate-limit info |
 
@@ -81,8 +81,7 @@ Heads-up: this instance is intentionally auth-free and rate-limit-free — on a 
 - **Engine**: [hunspell-asm](https://github.com/kwonoj/hunspell-asm) — real Hunspell compiled to WebAssembly (no native build step, loads in ~600ms with the full dictionary).
 - **Dictionary**: dict-mn by Batmunkh Dorjgotov, vendored into `words/` from the [bataak/dict-mn](https://github.com/bataak/dict-mn) release `2026.09.21` — 621k Mongolian word forms, `mn_MN.aff` with 4,198 REP rules + TRY alphabet, MPL-2.0.
 - **Supplement**: the dictionary still misses some modern terminology and common postposition/inflected forms (`руу`, `рүү`, `компьютертэй`, `чат`, `интернэт`, `апп`, `вэб`, …). `words/supplement.txt` lists verified valid words compliant with standard Mongolian Cyrillic orthography. Those words are never flagged, *and* the suggestion engine may propose them. Each user can also extend their own list privately from the UI (**Тольд нэмэх**).
-- **Suggestion strategy**: hunspell's ngram phase alone can miss direct fixes for single-edit mistakes, so the server generates single-edit neighbours (duplicate deletions, deletions, transpositions, substitutions, and insertions with TRY letters and title-case support), verifies each against the dictionary, and ranks them ahead of the ngram tail. Common typos like `монгл → монгол`, `саайн → сайн`, `тээвэрээр → тээврээр`, `хүүнтэй → хүнтэй`, and `Уланбаатар → Улаанбаатар` come out first.
-- **Suggestion tuning**: appends `MAXNGRAMSUGS 10` / `MAXDIFF 10` to the aff so the hunspell tail comes back rich instead of terse.
+- **Suggestion strategy** — the server checks single-letter insertions, deletions, substitutions, and adjacent swaps against the dictionary and its affix rules. When no direct correction is available, it falls back to Hunspell's replacement rules and n-gram search. Bounded caches reuse recent spell checks and suggestion results.
 - `nspell` (pure-JS hunspell) was tried first and is incompatible with dict-mn: it pre-expands every affix combination into one JS object and hits V8's property-count limit.
 - `npm` overrides pin `nanoid` to a patched version, and `scripts/patch-nanoid.cjs` (postinstall) adjusts hunspell-asm's import of it — `npm audit` stays at 0 vulnerabilities.
 
@@ -95,7 +94,7 @@ TAG=2026.09.21
 curl -fsSL -o words/mn_MN.aff "https://raw.githubusercontent.com/bataak/dict-mn/$TAG/mn_MN/mn_MN.aff"
 curl -fsSL -o words/mn_MN.dic "https://raw.githubusercontent.com/bataak/dict-mn/$TAG/mn_MN/mn_MN.dic"
 curl -fsSL -o words/LICENSE   "https://raw.githubusercontent.com/bataak/dict-mn/main/LICENSE"
-npm test                       # 33 assertions, then `npm run ui`
+npm test                       # then npm run ui
 ```
 
 Note: releases up to `2026.09.07` were LPPL-1.3c; `2026.09.21` and later are MPL-2.0 (the `LICENSE` file at the `2026.09.21` tag lagged behind the file headers, so the header inside `mn_MN.aff` is authoritative).
